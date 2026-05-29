@@ -8,7 +8,6 @@ import os
 import subprocess
 import sys
 import time
-import threading
 from pathlib import Path
 
 SUPPORTED_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".m4v"}
@@ -169,12 +168,41 @@ def ask_settings() -> tuple:
     return crf, preset
 
 
+BAR_WIDTH = 30
+
+
+def get_duration(input_path: str) -> float:
+    """Return video duration in seconds via ffprobe, or 0 if unavailable."""
+    cmd = [
+        FFPROBE_CMD,
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        input_path
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return float(result.stdout.strip())
+    except (ValueError, subprocess.TimeoutExpired):
+        return 0.0
+
+
+def render_bar(pct: float, elapsed: float, eta: float | None) -> str:
+    filled = int(BAR_WIDTH * pct)
+    bar    = "█" * filled + "░" * (BAR_WIDTH - filled)
+    eta_str = f" | ETA {format_elapsed(eta)}" if eta is not None else ""
+    return f"\r  [{bar}] {pct * 100:5.1f}% | {format_elapsed(elapsed)} elapsed{eta_str}"
+
+
 def compress_video(input_path: str, output_path: str, crf: int, preset: str, audio: str):
     input_size = os.path.getsize(input_path)
+    duration   = get_duration(input_path)
+
     print(f"\n  Input  : {Path(input_path).name}")
     print(f"  Size   : {format_size(input_size)}")
-    print(f"  Output : {Path(output_path).name}")
-    print(f"  Please wait, this may take a while...\n")
+    if duration:
+        print(f"  Length : {format_elapsed(duration)}")
+    print(f"  Output : {Path(output_path).name}\n")
 
     cmd = [
         FFMPEG_CMD,
@@ -186,32 +214,43 @@ def compress_video(input_path: str, output_path: str, crf: int, preset: str, aud
         "-b:a", audio,
         "-tag:v", "hvc1",
         "-movflags", "+faststart",
+        "-progress", "pipe:1",
+        "-nostats",
         "-y",
         output_path
     ]
 
-    start = time.time()
-    stop_timer = threading.Event()
+    start          = time.time()
+    current_us     = 0
+    process        = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 
-    def live_timer():
-        while not stop_timer.is_set():
+    for line in process.stdout:
+        line = line.strip()
+        if line.startswith("out_time_us="):
+            try:
+                current_us = max(current_us, int(line.split("=", 1)[1]))
+            except ValueError:
+                pass
+
+        if line.startswith("progress="):
             elapsed = time.time() - start
-            print(f"\r  Elapsed: {format_elapsed(elapsed)}", end="", flush=True)
-            time.sleep(1)
+            if duration > 0:
+                pct = min(current_us / (duration * 1_000_000), 1.0)
+                eta = (elapsed / pct) * (1 - pct) if pct > 0.01 else None
+                print(render_bar(pct, elapsed, eta), end="", flush=True)
+            else:
+                print(f"\r  Elapsed: {format_elapsed(elapsed)}", end="", flush=True)
 
-    timer_thread = threading.Thread(target=live_timer, daemon=True)
-    timer_thread.start()
-
-    result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    stop_timer.set()
-    timer_thread.join()
-
+    process.wait()
     elapsed = time.time() - start
-    print(f"\r  Elapsed: {format_elapsed(elapsed)}  (done)", flush=True)
 
-    if result.returncode != 0:
-        print(f"\n  Compression failed (FFmpeg exit code {result.returncode})")
+    if duration > 0:
+        print(render_bar(1.0, elapsed, 0), flush=True)
+    else:
+        print(f"\r  Elapsed: {format_elapsed(elapsed)}  (done)", flush=True)
+
+    if process.returncode != 0:
+        print(f"\n  Compression failed (FFmpeg exit code {process.returncode})")
         return
 
     if not os.path.exists(output_path):
